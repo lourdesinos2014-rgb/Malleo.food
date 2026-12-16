@@ -1,0 +1,10 @@
+project_id = "malleo-food"
+
+[db]
+major_version = 16
+
+[functions.admin-users]
+verify_jwt = true
+
+[functions.malleo-ai]
+verify_jwt = true

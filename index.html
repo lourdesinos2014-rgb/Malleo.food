@@ -2,86 +2,22 @@
 <html lang="es">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#f5f4ef" />
-    <meta
-      name="description"
-      content="Malleo Food: gestión de alimentos, pedidos e inventario para Malleo Lodge."
-    />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#183c31" />
+    <meta name="description" content="Malleo Food: pedidos e inventario operativo del Lodge." />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
     <title>Malleo Food · Malleo Lodge</title>
     <link rel="icon" href="favicon.svg" type="image/svg+xml" />
+    <link rel="manifest" href="manifest.webmanifest" />
     <link rel="stylesheet" href="styles.css" />
+    <script src="config.js"></script>
   </head>
   <body>
-    <div class="app-shell">
-      <aside class="sidebar" id="sidebar">
-        <a class="brand" href="#" aria-label="Malleo Food, inicio" data-page-link="dashboard">
-          <span class="brand-mark" aria-hidden="true">
-            <svg viewBox="0 0 42 42" fill="none">
-              <path d="M5 31.5 16.7 13l6.1 9.2 4.3-6.1L37 31.5H5Z" fill="currentColor" />
-              <path d="m14 31.5 8.7-12 8.5 12H14Z" fill="#F5F4EF" opacity=".8" />
-              <path d="M7 35h28" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" />
-            </svg>
-          </span>
-          <span class="brand-copy"><strong>malleo<span>.</span></strong><small>FOOD MANAGEMENT</small></span>
-        </a>
-
-        <div class="workspace-label">MENÚ PRINCIPAL</div>
-        <nav class="main-nav" aria-label="Navegación principal">
-          <button class="nav-link active" data-page-link="dashboard">
-            <span class="nav-icon"><svg viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="4" rx="1.5"/><rect x="13.5" y="10.5" width="7" height="10" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/></svg></span>
-            <span>Panel principal</span>
-          </button>
-          <button class="nav-link" data-page-link="orders">
-            <span class="nav-icon"><svg viewBox="0 0 24 24"><path d="M7 4.5h10a2 2 0 0 1 2 2v13H5v-13a2 2 0 0 1 2-2Z"/><path d="M9 4.5V3h6v1.5M8.5 9h7M8.5 13h7M8.5 17h4"/></svg></span>
-            <span>Pedidos</span><span class="nav-count" id="pending-count">0</span>
-          </button>
-          <button class="nav-link" data-page-link="inventory">
-            <span class="nav-icon"><svg viewBox="0 0 24 24"><path d="m4 8 8-4 8 4-8 4-8-4Z"/><path d="m4 12 8 4 8-4M4 16l8 4 8-4"/></svg></span>
-            <span>Inventario</span>
-          </button>
-          <button class="nav-link" data-page-link="catalog">
-            <span class="nav-icon"><svg viewBox="0 0 24 24"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v17H6.5A2.5 2.5 0 0 1 4 17.5v-12Z"/><path d="M4 17.5A2.5 2.5 0 0 1 6.5 15H20M8 7h8M8 10h6"/></svg></span>
-            <span>Catálogo</span>
-          </button>
-        </nav>
-
-        <div class="workspace-label reports-label">ANÁLISIS</div>
-        <nav class="main-nav" aria-label="Análisis">
-          <button class="nav-link" data-page-link="reports">
-            <span class="nav-icon"><svg viewBox="0 0 24 24"><path d="M4 19.5h16M6.5 16V11M12 16V5M17.5 16V8"/></svg></span>
-            <span>Reportes</span>
-          </button>
-        </nav>
-
-        <div class="sidebar-bottom">
-          <div class="season-card">
-            <div class="season-icon"><svg viewBox="0 0 24 24"><path d="M12 3v2M12 19v2M4.6 4.6 6 6m12 12 1.4 1.4M3 12h2m14 0h2M4.6 19.4 6 18m12-12 1.4-1.4"/><circle cx="12" cy="12" r="4"/></svg></div>
-            <div><strong>Temporada activa</strong><span>Verano · 2025/26</span></div>
-          </div>
-          <div class="profile">
-            <div class="avatar">ML</div>
-            <div class="profile-copy"><strong>Malleo Lodge</strong><span>Administrador</span></div>
-            <button class="more-button" aria-label="Opciones de perfil">···</button>
-          </div>
-        </div>
-      </aside>
-
-      <main class="main-area">
-        <header class="topbar">
-          <button class="mobile-menu" id="mobile-menu" aria-label="Abrir menú"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
-          <div class="breadcrumb"><span>Malleo Lodge</span><span class="crumb-slash">/</span><strong id="breadcrumb-current">Panel principal</strong></div>
-          <div class="topbar-right">
-            <span class="today-label" id="today-label"></span>
-            <button class="icon-button notification-button" aria-label="Notificaciones">
-              <svg viewBox="0 0 24 24"><path d="M18 9a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9ZM10 21h4"/></svg><i></i>
-            </button>
-          </div>
-        </header>
-        <div class="page-content" id="page-content"></div>
-      </main>
+    <div id="app" class="live-app" aria-live="polite">
+      <main class="boot-screen"><span class="brand-mark">M</span><p>Conectando con MALLEO FOOD…</p></main>
     </div>
-    <div class="toast-region" id="toast-region" aria-live="polite"></div>
-    <script src="app.js"></script>
+    <div id="toast-region" class="toast-region" aria-live="polite"></div>
+    <script type="module" src="app.mjs"></script>
   </body>
 </html>

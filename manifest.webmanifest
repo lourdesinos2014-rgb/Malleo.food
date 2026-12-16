@@ -1,0 +1,14 @@
+{
+  "name": "Malleo Food",
+  "short_name": "Malleo Food",
+  "description": "Pedidos e inventario operativo de Malleo Lodge",
+  "lang": "es-AR",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#f5f4ef",
+  "theme_color": "#183c31",
+  "icons": [
+    { "src": "favicon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }
+  ]
+}

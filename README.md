@@ -1,16 +1,29 @@
-# Malleo.food
-Sistema integral de gestión alimentaria para Malleo Lodge.
+# MALLEO FOOD
 
-## Demo funcional
+Aplicación web operativa para pedidos e inventario por sectores de Malleo Lodge. La interfaz activa es una PWA sin datos ficticios; conserva la demo original en `legacy-demo/`.
 
-Malleo Food es una aplicación web estática de demostración, adaptable a celulares y escritorio. Incluye panel principal, gestión de pedidos, inventario, catálogo gastronómico y reportes. Los cambios de pedidos y existencias se guardan en el almacenamiento local del navegador.
+## Ejecutar localmente
 
-### Ejecutar
+1. Copiá `config.js.example` como `config.js` y completá `supabaseUrl` y `supabaseAnonKey` con la URL y la clave publicable/anon de un proyecto **de desarrollo**.
+2. Aplicá las migraciones `supabase/migrations/*.sql` a un proyecto Supabase local descartable, en orden. No las ejecutes contra producción sin revisión y respaldo.
+3. Desde la raíz del proyecto, iniciá un servidor estático:
 
-Abrí `index.html` directamente en un navegador o serví la carpeta con cualquier servidor estático, por ejemplo:
+   ```powershell
+   python -m http.server 8000
+   ```
 
-```bash
-python3 -m http.server 8000
-```
+4. Abrí `http://localhost:8000`. Para probar Auth, agregá esa URL a los redirect URLs permitidos del proyecto Supabase.
 
-Luego visitá `http://localhost:8000`. No requiere instalación de dependencias ni conexión a un backend.
+La clave `anon`/publicable es pública por diseño y queda limitada por RLS. La clave `service_role` y la clave de IA solo se configuran como secretos de Edge Functions; nunca se agregan a `config.js`.
+
+## Módulos
+
+- Auth: inicio/cierre, recuperación y actualización de contraseña, perfil, sectores explícitos y verificación TOTP para operaciones administrativas AAL2.
+- Pedidos: creación por RPC, consulta RLS, líneas múltiples, registro de entregas parciales, cancelación de remanentes y consulta histórica.
+- Inventario: saldos por ubicación, movimientos y ajustes con motivo mediante RPC transaccional.
+- Administración: invitación de usuarios desde Edge Function, permisos/asignaciones individuales, activación de perfiles/sectores, productos, ubicaciones y auditoría.
+- Reportes operativos agregados para `reports.read`.
+- MALLEO IA: chat de sesión efímera, contexto de lectura servido con JWT/RLS y proveedor Gemini desacoplado tras Edge Function. La transferencia está apagada por defecto hasta revisar privacidad y condiciones del proveedor.
+- PWA: manifest y caché del shell estático. Pedidos, existencias, credenciales y conversaciones no se guardan en el caché offline.
+
+Ver [arquitectura, configuración de Edge Functions y pendientes](docs/ARQUITECTURA-MALLEO-FOOD.md).

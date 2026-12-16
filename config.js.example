@@ -1,0 +1,6 @@
+// Copiar como config.js y completar solo con la URL del proyecto y su clave publicable/anon.
+// Nunca agregar aquí una clave service_role.
+window.MALLEO_CONFIG = {
+  supabaseUrl: "https://TU-PROYECTO.supabase.co",
+  supabaseAnonKey: "TU_CLAVE_PUBLICABLE_O_ANON",
+};

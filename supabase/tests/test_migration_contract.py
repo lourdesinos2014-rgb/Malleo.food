@@ -10,6 +10,8 @@ DOC = (ROOT / "docs/ARQUITECTURA-MALLEO-FOOD.md").read_text(encoding="utf-8")
 CORE = (ROOT / "supabase/migrations/20261216000100_core_schema.sql").read_text(encoding="utf-8")
 RLS = (ROOT / "supabase/migrations/20261216000200_rls_policies.sql").read_text(encoding="utf-8")
 RPC = (ROOT / "supabase/migrations/20261216000300_rpc_functions.sql").read_text(encoding="utf-8")
+ADMIN = (ROOT / "supabase/migrations/20261216000400_admin_resources.sql").read_text(encoding="utf-8")
+CATALOG = (ROOT / "supabase/migrations/20261216000500_shared_catalog.sql").read_text(encoding="utf-8")
 
 
 def function_body(source: str, name: str) -> str:
@@ -127,6 +129,58 @@ class MigrationContractTests(unittest.TestCase):
         self.assertIn("assert_admin_permission('users.manage')", body)
         self.assertIn("p_request_id", body)
         self.assertIn("append_audit", body)
+
+    def test_catalog_admin_rpc_is_mfa_sector_scoped_and_audited(self):
+        for name in ("admin_upsert_product", "admin_upsert_location"):
+            body = function_body(ADMIN, name)
+            self.assertIn("assert_admin_permission('catalog.manage')", body)
+            self.assertIn("has_explicit_sector_access(p_sector_id)", body)
+            self.assertIn("assert_active_sector(p_sector_id)", body)
+            self.assertIn("append_audit", body)
+        self.assertIn("'catalog.manage'", ADMIN)
+        self.assertIn("public.has_admin_mfa()", ADMIN)
+
+    def test_admin_profile_deactivation_keeps_one_admin_and_audits(self):
+        body = function_body(ADMIN, "admin_set_profile_active")
+        self.assertIn("assert_admin_permission('users.manage')", body)
+        self.assertIn("lock table public.user_permissions", body)
+        self.assertIn("last active user administrator", body)
+        self.assertIn("append_audit", body)
+
+    def test_auth_admin_edge_is_the_only_service_role_auth_path(self):
+        source = (ROOT / "supabase/functions/admin-users/index.ts").read_text(encoding="utf-8")
+        self.assertIn("SUPABASE_SERVICE_ROLE_KEY", source)
+        self.assertIn("auth.admin.inviteUserByEmail", source)
+        self.assertIn('"admin_provision_profile"', source)
+        self.assertIn('"admin_set_user_permission"', source)
+        self.assertIn('"admin_log_auth_operation"', source)
+        self.assertIn("currentLevel !== \"aal2\"", source)
+        self.assertNotIn("serviceKey).from(", source)
+
+    def test_shared_catalog_keeps_sector_instances_and_scopes_sharing(self):
+        self.assertIn("create table public.catalog_items", CATALOG.lower())
+        self.assertIn("add column catalog_item_id uuid", CATALOG.lower())
+        self.assertIn("products_catalog_item_sector_unique", CATALOG)
+        self.assertIn("catalog_items_sync_products", CATALOG)
+        share = function_body(CATALOG, "admin_share_catalog_product")
+        self.assertIn("assert_admin_permission('catalog.manage')", share)
+        self.assertIn("has_explicit_sector_access(v_source.sector_id)", share)
+        self.assertIn("has_explicit_sector_access(p_target_sector_id)", share)
+        self.assertIn("assert_active_sector(p_target_sector_id)", share)
+        self.assertIn("on conflict (catalog_item_id, sector_id) do nothing", share)
+        self.assertIn("catalog.product_shared", share)
+        self.assertIn("admin_set_sector_product_active", CATALOG)
+
+    def test_ai_edge_is_permission_scoped_read_only_and_stateless_by_default(self):
+        source = (ROOT / "supabase/functions/malleo-ai/index.ts").read_text(encoding="utf-8")
+        self.assertIn("malleo_ai.read", source)
+        self.assertIn("MALLEO_AI_EXTERNAL_DATA_APPROVED", source)
+        self.assertIn("store: false", source)
+        self.assertIn("userClient.from(\"orders\")", source)
+        self.assertNotIn("SUPABASE_SERVICE_ROLE_KEY", source)
+        for mutation in ("create_order", "record_delivery", "cancel_order", "adjust_inventory"):
+            self.assertNotIn(f'userClient.rpc("{mutation}"', source)
+        self.assertNotIn("auth.admin", source)
 
 
 if __name__ == "__main__":
