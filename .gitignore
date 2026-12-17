@@ -2,6 +2,8 @@ config.js
 .env
 .env.*
 !.env.example
+supabase/functions/.env
+supabase/functions/**/.env
 .DS_Store
 Thumbs.db
 __pycache__/

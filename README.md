@@ -19,8 +19,8 @@ La clave `anon`/publicable es pública por diseño y queda limitada por RLS. La 
 ## Módulos
 
 - Auth: inicio/cierre, recuperación y actualización de contraseña, perfil, sectores explícitos y verificación TOTP para operaciones administrativas AAL2.
-- Pedidos: creación por RPC, consulta RLS, líneas múltiples, registro de entregas parciales, cancelación de remanentes y consulta histórica.
-- Inventario: saldos por ubicación, movimientos y ajustes con motivo mediante RPC transaccional.
+- Pedidos: creacion por RPC, consulta RLS, preparacion, entregas parciales limitadas al saldo real y permisos de cancelacion separados antes y despues de preparar.
+- Inventario: saldos por ubicacion, movimientos, ajustes y compensaciones vinculadas e idempotentes mediante RPC.
 - Administración: invitación de usuarios desde Edge Function, permisos/asignaciones individuales, activación de perfiles/sectores, productos, ubicaciones y auditoría.
 - Reportes operativos agregados para `reports.read`.
 - MALLEO IA: chat de sesión efímera, contexto de lectura servido con JWT/RLS y proveedor Gemini desacoplado tras Edge Function. La transferencia está apagada por defecto hasta revisar privacidad y condiciones del proveedor.

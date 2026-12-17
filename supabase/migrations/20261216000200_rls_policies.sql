@@ -4,7 +4,7 @@ begin;
 create or replace function public.has_permission(p_permission_key text)
 returns boolean
 language sql stable security definer
-set search_path = public, pg_temp
+set search_path = pg_catalog, public, pg_temp
 as $$
   select exists (
     select 1
@@ -19,7 +19,7 @@ $$;
 create or replace function public.has_admin_mfa()
 returns boolean
 language sql stable
-set search_path = public, pg_temp
+set search_path = pg_catalog, public, pg_temp
 as $$
   select coalesce(auth.jwt() ->> 'aal' = 'aal2', false);
 $$;
@@ -27,7 +27,7 @@ $$;
 create or replace function public.has_explicit_sector_access(p_sector_id text)
 returns boolean
 language sql stable security definer
-set search_path = public, pg_temp
+set search_path = pg_catalog, public, pg_temp
 as $$
   select exists (
     select 1 from public.profiles p
@@ -42,10 +42,13 @@ $$;
 create or replace function public.can_access_sector(p_sector_id text)
 returns boolean
 language sql stable security definer
-set search_path = public, pg_temp
+set search_path = pg_catalog, public, pg_temp
 as $$
-  select public.has_explicit_sector_access(p_sector_id)
-    or (public.has_permission('orders.read_all') and public.has_admin_mfa());
+  select case
+    when public.has_permission('users.manage') or public.has_permission('orders.read_all')
+      then public.has_admin_mfa()
+    else public.has_explicit_sector_access(p_sector_id)
+  end;
 $$;
 
 -- Operational reads are restricted to active sectors. Historical order/event
@@ -53,12 +56,12 @@ $$;
 create or replace function public.can_operate_in_sector(p_sector_id text)
 returns boolean
 language sql stable security definer
-set search_path = public, pg_temp
+set search_path = pg_catalog, public, pg_temp
 as $$
   select exists (
     select 1 from public.sectors s
     where s.id = p_sector_id and s.active
-  ) and public.has_explicit_sector_access(p_sector_id);
+  ) and public.can_access_sector(p_sector_id);
 $$;
 
 alter table public.sectors enable row level security;
@@ -108,13 +111,13 @@ create policy user_permissions_read_self_or_admin on public.user_permissions
 
 create policy products_read_authorized_sector on public.products
   for select to authenticated using (
-    active and (public.has_permission('inventory.read') or public.has_permission('orders.create'))
+    active and (public.has_permission('inventory.read') or public.has_permission('inventory.compensate') or public.has_permission('orders.create'))
     and public.can_operate_in_sector(sector_id)
   );
 
 create policy locations_read_authorized_sector on public.locations
   for select to authenticated using (
-    active and (public.has_permission('inventory.read') or public.has_permission('orders.deliver'))
+    active and (public.has_permission('inventory.read') or public.has_permission('inventory.compensate') or public.has_permission('orders.deliver'))
     and public.can_operate_in_sector(sector_id)
   );
 
@@ -151,12 +154,14 @@ create policy order_events_read_authorized_sector on public.order_events
 
 create policy inventory_balances_read_authorized_sector on public.inventory_balances
   for select to authenticated using (
-    public.has_permission('inventory.read') and public.can_operate_in_sector(sector_id)
+    (public.has_permission('inventory.read') or public.has_permission('inventory.compensate'))
+    and public.can_operate_in_sector(sector_id)
   );
 
 create policy inventory_movements_read_authorized_sector on public.inventory_movements
   for select to authenticated using (
-    public.has_permission('inventory.read_movements') and public.has_explicit_sector_access(sector_id)
+    (public.has_permission('inventory.read_movements') or public.has_permission('inventory.compensate'))
+    and public.can_access_sector(sector_id)
   );
 
 create policy audit_log_read_admin_mfa on public.audit_log
@@ -185,11 +190,11 @@ grant select on public.sectors, public.profiles, public.user_sector_assignments,
 revoke all on sequence public.orders_order_number_seq, public.order_events_id_seq,
   public.audit_log_id_seq from public, anon, authenticated, service_role;
 
-revoke all on function public.has_permission(text) from public, anon;
-revoke all on function public.has_admin_mfa() from public, anon;
-revoke all on function public.has_explicit_sector_access(text) from public, anon;
-revoke all on function public.can_access_sector(text) from public, anon;
-revoke all on function public.can_operate_in_sector(text) from public, anon;
+revoke all on function public.has_permission(text) from public, anon, service_role;
+revoke all on function public.has_admin_mfa() from public, anon, service_role;
+revoke all on function public.has_explicit_sector_access(text) from public, anon, service_role;
+revoke all on function public.can_access_sector(text) from public, anon, service_role;
+revoke all on function public.can_operate_in_sector(text) from public, anon, service_role;
 grant execute on function public.has_permission(text), public.has_admin_mfa(),
   public.has_explicit_sector_access(text),
   public.can_access_sector(text), public.can_operate_in_sector(text) to authenticated;

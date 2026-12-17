@@ -11,6 +11,7 @@ drop policy products_read_authorized_sector on public.products;
 create policy products_read_authorized_sector on public.products
   for select to authenticated using (
     (active and (public.has_permission('inventory.read') or public.has_permission('inventory.adjust')
+      or public.has_permission('inventory.compensate')
       or public.has_permission('orders.create')
       or public.has_permission('malleo_ai.read'))
       and public.can_operate_in_sector(sector_id))
@@ -22,6 +23,7 @@ drop policy locations_read_authorized_sector on public.locations;
 create policy locations_read_authorized_sector on public.locations
   for select to authenticated using (
     (active and (public.has_permission('inventory.read') or public.has_permission('inventory.adjust')
+      or public.has_permission('inventory.compensate')
       or public.has_permission('orders.deliver')
       or public.has_permission('malleo_ai.read'))
       and public.can_operate_in_sector(sector_id))
@@ -33,6 +35,7 @@ drop policy inventory_balances_read_authorized_sector on public.inventory_balanc
 create policy inventory_balances_read_authorized_sector on public.inventory_balances
   for select to authenticated using (
     (public.has_permission('inventory.read') or public.has_permission('inventory.adjust')
+      or public.has_permission('inventory.compensate')
       or public.has_permission('malleo_ai.read'))
     and public.can_operate_in_sector(sector_id)
   );
@@ -49,7 +52,7 @@ create or replace function public.admin_upsert_product(
 )
 returns uuid
 language plpgsql security definer
-set search_path = public, pg_temp
+set search_path = pg_catalog, public, pg_temp
 as $$
 declare
   v_actor uuid := auth.uid();
@@ -57,7 +60,7 @@ declare
   v_old_sector text;
 begin
   perform public.assert_admin_permission('catalog.manage');
-  if not public.has_explicit_sector_access(p_sector_id) then
+  if not public.can_operate_in_sector(p_sector_id) then
     raise exception 'sector access denied' using errcode = '42501';
   end if;
   perform public.assert_active_sector(p_sector_id);
@@ -101,14 +104,14 @@ create or replace function public.admin_upsert_location(
 )
 returns uuid
 language plpgsql security definer
-set search_path = public, pg_temp
+set search_path = pg_catalog, public, pg_temp
 as $$
 declare
   v_id uuid;
   v_old_sector text;
 begin
   perform public.assert_admin_permission('catalog.manage');
-  if not public.has_explicit_sector_access(p_sector_id) then
+  if not public.can_operate_in_sector(p_sector_id) then
     raise exception 'sector access denied' using errcode = '42501';
   end if;
   perform public.assert_active_sector(p_sector_id);
@@ -144,7 +147,7 @@ create or replace function public.admin_log_auth_operation(
 )
 returns boolean
 language plpgsql security definer
-set search_path = public, pg_temp
+set search_path = pg_catalog, public, pg_temp
 as $$
 begin
   perform public.assert_admin_permission('users.manage');
@@ -163,7 +166,7 @@ $$;
 create or replace function public.admin_set_profile_active(p_user_id uuid, p_active boolean)
 returns void
 language plpgsql security definer
-set search_path = public, pg_temp
+set search_path = pg_catalog, public, pg_temp
 as $$
 declare
   v_was_active boolean;
@@ -198,10 +201,10 @@ begin
 end;
 $$;
 
-revoke all on function public.admin_upsert_product(uuid, text, text, text, text, numeric, boolean, boolean) from public, anon, authenticated;
-revoke all on function public.admin_upsert_location(uuid, text, text, text, boolean) from public, anon, authenticated;
-revoke all on function public.admin_log_auth_operation(uuid, text, uuid) from public, anon, authenticated;
-revoke all on function public.admin_set_profile_active(uuid, boolean) from public, anon, authenticated;
+revoke all on function public.admin_upsert_product(uuid, text, text, text, text, numeric, boolean, boolean) from public, anon, authenticated, service_role;
+revoke all on function public.admin_upsert_location(uuid, text, text, text, boolean) from public, anon, authenticated, service_role;
+revoke all on function public.admin_log_auth_operation(uuid, text, uuid) from public, anon, authenticated, service_role;
+revoke all on function public.admin_set_profile_active(uuid, boolean) from public, anon, authenticated, service_role;
 grant execute on function public.admin_upsert_product(uuid, text, text, text, text, numeric, boolean, boolean) to authenticated;
 grant execute on function public.admin_upsert_location(uuid, text, text, text, boolean) to authenticated;
 grant execute on function public.admin_log_auth_operation(uuid, text, uuid) to authenticated;

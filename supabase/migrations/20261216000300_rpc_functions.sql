@@ -4,7 +4,7 @@ begin;
 create or replace function public.assert_sector_permission(p_permission_key text, p_sector_id text)
 returns void
 language plpgsql security definer
-set search_path = public, pg_temp
+set search_path = pg_catalog, public, pg_temp
 as $$
 begin
   if auth.uid() is null then
@@ -13,7 +13,7 @@ begin
   if not public.has_permission(p_permission_key) then
     raise exception 'missing permission: %', p_permission_key using errcode = '42501';
   end if;
-  if not public.has_explicit_sector_access(p_sector_id) then
+  if not public.can_access_sector(p_sector_id) then
     raise exception 'sector access denied' using errcode = '42501';
   end if;
 end;
@@ -22,7 +22,7 @@ $$;
 create or replace function public.assert_active_sector(p_sector_id text)
 returns void
 language plpgsql security definer
-set search_path = public, pg_temp
+set search_path = pg_catalog, public, pg_temp
 as $$
 declare
   v_active boolean;
@@ -37,7 +37,7 @@ $$;
 create or replace function public.assert_admin_permission(p_permission_key text)
 returns void
 language plpgsql security definer
-set search_path = public, pg_temp
+set search_path = pg_catalog, public, pg_temp
 as $$
 begin
   if auth.uid() is null then
@@ -62,7 +62,7 @@ create or replace function public.append_audit(
 )
 returns void
 language plpgsql security definer
-set search_path = public, pg_temp
+set search_path = pg_catalog, public, pg_temp
 as $$
 begin
   insert into public.audit_log (actor_id, action, entity_type, entity_id, sector_id, request_id, details)
@@ -80,7 +80,7 @@ create or replace function public.create_order(
 )
 returns uuid
 language plpgsql security definer
-set search_path = public, pg_temp
+set search_path = pg_catalog, public, pg_temp
 as $$
 declare
   v_actor uuid := auth.uid();
@@ -188,7 +188,7 @@ create or replace function public.record_delivery(
 )
 returns uuid
 language plpgsql security definer
-set search_path = public, pg_temp
+set search_path = pg_catalog, public, pg_temp
 as $$
 declare
   v_actor uuid := auth.uid();
@@ -205,6 +205,7 @@ declare
   v_product_id uuid;
   v_raw_quantity numeric;
   v_quantity numeric(12,3);
+  v_available numeric(14,3);
   v_line_count integer;
   v_already_delivered numeric(12,3);
   v_new_balance numeric(14,3);
@@ -212,6 +213,7 @@ declare
   v_inventory_tracked boolean;
   v_all_delivered boolean;
   v_any_delivered boolean;
+  v_delivered_lines integer := 0;
 begin
   select * into v_order from public.orders where id = p_order_id for update;
   if not found then raise exception 'order not found' using errcode = 'P0002'; end if;
@@ -307,24 +309,36 @@ begin
   loop
     select oi.* into v_order_item from public.order_items oi where oi.id = v_item_id;
     select p.inventory_tracked into v_inventory_tracked from public.products p where p.id = v_order_item.product_id;
-    insert into public.delivery_items (
-      delivery_id, order_id, sector_id, order_item_id, product_id, location_id, quantity
-    ) values (
-      v_delivery_id, p_order_id, v_order.sector_id, v_item_id, v_order_item.product_id, v_location_id, v_quantity
-    ) returning id into v_delivery_item_id;
-
     if v_inventory_tracked then
+      -- Lock and consume only the available quantity. A concurrent delivery waits
+      -- for this row and then observes the reduced balance, never a stale amount.
+      select b.quantity into v_available from public.inventory_balances b
+      where b.product_id = v_order_item.product_id
+        and b.location_id = v_location_id
+        and b.sector_id = v_order.sector_id
+      for update;
+      if not found then v_available := 0; end if;
+      v_quantity := least(v_quantity, v_available);
+      if v_quantity <= 0 then continue; end if;
       update public.inventory_balances b
       set quantity = b.quantity - v_quantity, updated_at = now()
       where b.product_id = v_order_item.product_id
         and b.location_id = v_location_id
         and b.sector_id = v_order.sector_id
-        and b.quantity >= v_quantity
       returning b.quantity into v_new_balance;
-      if not found then
-        raise exception 'insufficient or unconfigured stock for product % at location %',
-          v_order_item.product_id, v_location_id using errcode = '23514';
-      end if;
+      if not found then raise exception 'inventory balance disappeared during delivery' using errcode = '40001'; end if;
+    end if;
+
+    if v_quantity > 0 then
+      insert into public.delivery_items (
+        delivery_id, order_id, sector_id, order_item_id, product_id, location_id, quantity
+      ) values (
+        v_delivery_id, p_order_id, v_order.sector_id, v_item_id, v_order_item.product_id, v_location_id, v_quantity
+      ) returning id into v_delivery_item_id;
+      v_delivered_lines := v_delivered_lines + 1;
+    end if;
+
+    if v_inventory_tracked and v_quantity > 0 then
       insert into public.inventory_movements (
         sector_id, product_id, location_id, movement_type, quantity_delta,
         balance_after, delivery_item_id, actor_id
@@ -334,6 +348,10 @@ begin
       );
     end if;
   end loop;
+
+  if v_delivered_lines = 0 then
+    raise exception 'no stock is available for this delivery request' using errcode = '23514';
+  end if;
 
   select not exists (
     select 1 from public.order_items oi
@@ -345,7 +363,7 @@ begin
     select 1 from public.delivery_items di join public.deliveries d on d.id = di.delivery_id
     where d.order_id = p_order_id
   ) into v_any_delivered;
-  update public.orders set status = case
+  update public.orders set prepared_at = coalesce(prepared_at, now()), status = case
     when v_all_delivered then 'delivered'
     when v_any_delivered then 'partially_delivered'
     else 'open' end
@@ -361,10 +379,36 @@ begin
 end;
 $$;
 
+create or replace function public.start_order_preparation(p_order_id uuid)
+returns timestamptz
+language plpgsql security definer
+set search_path = pg_catalog, public, pg_temp
+as $$
+declare
+  v_order public.orders%rowtype;
+  v_prepared_at timestamptz;
+begin
+  select * into v_order from public.orders where id = p_order_id for update;
+  if not found then raise exception 'order not found' using errcode = 'P0002'; end if;
+  perform public.assert_sector_permission('orders.prepare', v_order.sector_id);
+  if v_order.status in ('delivered', 'cancelled') then
+    raise exception 'closed order cannot enter preparation' using errcode = '55000';
+  end if;
+  perform public.assert_active_sector(v_order.sector_id);
+  if v_order.prepared_at is not null then return v_order.prepared_at; end if;
+  update public.orders set prepared_at = now() where id = p_order_id returning prepared_at into v_prepared_at;
+  insert into public.order_events (order_id, sector_id, actor_id, event_type, details)
+    values (p_order_id, v_order.sector_id, auth.uid(), 'preparation_started', '{}'::jsonb);
+  perform public.append_audit('order.preparation_started', 'order', p_order_id::text,
+    v_order.sector_id, null, '{}'::jsonb);
+  return v_prepared_at;
+end;
+$$;
+
 create or replace function public.cancel_order(p_order_id uuid, p_reason text)
 returns uuid
 language plpgsql security definer
-set search_path = public, pg_temp
+set search_path = pg_catalog, public, pg_temp
 as $$
 declare
   v_actor uuid := auth.uid();
@@ -373,9 +417,18 @@ declare
 begin
   select * into v_order from public.orders where id = p_order_id for update;
   if not found then raise exception 'order not found' using errcode = 'P0002'; end if;
-  perform public.assert_sector_permission('orders.cancel', v_order.sector_id);
   if p_reason is null or length(btrim(p_reason)) = 0 or char_length(p_reason) > 500 then
     raise exception 'cancellation reason is required and limited to 500 characters' using errcode = '22023';
+  end if;
+  if v_order.prepared_at is null then
+    if v_actor is distinct from v_order.created_by
+      or not public.has_permission('orders.cancel_before_preparation')
+      or not public.can_access_sector(v_order.sector_id) then
+      raise exception 'before preparation, only the authorized order creator may cancel' using errcode = '42501';
+    end if;
+  elsif not public.has_permission('orders.cancel_after_preparation')
+    or not public.can_access_sector(v_order.sector_id) then
+    raise exception 'after preparation, an authorized sector manager or global administrator may cancel' using errcode = '42501';
   end if;
   if v_order.status = 'delivered' then raise exception 'delivered order cannot be cancelled' using errcode = '55000'; end if;
   if v_order.status = 'cancelled' then
@@ -395,6 +448,71 @@ begin
 end;
 $$;
 
+create or replace function public.compensate_inventory(
+  p_movement_id uuid,
+  p_request_key uuid,
+  p_reason text
+)
+returns numeric
+language plpgsql security definer
+set search_path = pg_catalog, public, pg_temp
+as $$
+declare
+  v_actor uuid := auth.uid();
+  v_original public.inventory_movements%rowtype;
+  v_existing public.inventory_movements%rowtype;
+  v_balance numeric(14,3);
+  v_delta numeric(14,3);
+begin
+  if p_movement_id is null or p_request_key is null
+    or p_reason is null or length(btrim(p_reason)) = 0 or char_length(p_reason) > 500 then
+    raise exception 'movement, request key and a reason of at most 500 characters are required' using errcode = '22023';
+  end if;
+  select * into v_original from public.inventory_movements where id = p_movement_id for update;
+  if not found or v_original.movement_type = 'compensation' then
+    raise exception 'source movement is missing or is already a compensation' using errcode = '22023';
+  end if;
+  perform public.assert_sector_permission('inventory.compensate', v_original.sector_id);
+  perform pg_advisory_xact_lock(hashtextextended(v_actor::text || ':' || p_request_key::text, 0));
+  select * into v_existing from public.inventory_movements
+    where actor_id = v_actor and request_key = p_request_key
+      and movement_type in ('adjustment', 'compensation');
+  if found then
+    if v_existing.movement_type <> 'compensation'
+      or v_existing.compensates_movement_id <> p_movement_id
+      or v_existing.reason <> btrim(p_reason) then
+      raise exception 'request key already used with another inventory operation' using errcode = '22023';
+    end if;
+    return v_existing.balance_after;
+  end if;
+  perform public.assert_active_sector(v_original.sector_id);
+
+  insert into public.inventory_balances (product_id, location_id, sector_id, quantity)
+    values (v_original.product_id, v_original.location_id, v_original.sector_id, 0)
+    on conflict (product_id, location_id) do nothing;
+  select quantity into v_balance from public.inventory_balances
+    where product_id = v_original.product_id and location_id = v_original.location_id for update;
+  v_delta := -v_original.quantity_delta;
+  if v_balance + v_delta < 0 then
+    raise exception 'compensation would make inventory negative; record an authorized correction instead' using errcode = '23514';
+  end if;
+  v_balance := v_balance + v_delta;
+  update public.inventory_balances set quantity = v_balance, updated_at = now()
+    where product_id = v_original.product_id and location_id = v_original.location_id;
+  insert into public.inventory_movements (
+    sector_id, product_id, location_id, movement_type, quantity_delta,
+    balance_after, request_key, compensates_movement_id, reason, actor_id
+  ) values (
+    v_original.sector_id, v_original.product_id, v_original.location_id, 'compensation', v_delta,
+    v_balance, p_request_key, p_movement_id, btrim(p_reason), v_actor
+  );
+  perform public.append_audit('inventory.compensated', 'inventory_movement', p_movement_id::text,
+    v_original.sector_id, p_request_key,
+    jsonb_build_object('compensation_movement_id', (select id from public.inventory_movements where actor_id = v_actor and request_key = p_request_key and movement_type = 'compensation'), 'delta', v_delta, 'balance_after', v_balance, 'reason', btrim(p_reason)));
+  return v_balance;
+end;
+$$;
+
 create or replace function public.adjust_inventory(
   p_location_id uuid,
   p_product_id uuid,
@@ -404,7 +522,7 @@ create or replace function public.adjust_inventory(
 )
 returns numeric
 language plpgsql security definer
-set search_path = public, pg_temp
+set search_path = pg_catalog, public, pg_temp
 as $$
 declare
   v_actor uuid := auth.uid();
@@ -469,7 +587,7 @@ $$;
 create or replace function public.admin_set_primary_sector(p_user_id uuid, p_sector_id text)
 returns void
 language plpgsql security definer
-set search_path = public, pg_temp
+set search_path = pg_catalog, public, pg_temp
 as $$
 begin
   perform public.assert_admin_permission('users.manage');
@@ -495,7 +613,7 @@ create or replace function public.admin_provision_profile(
 )
 returns void
 language plpgsql security definer
-set search_path = public, pg_temp
+set search_path = pg_catalog, public, pg_temp
 as $$
 begin
   perform public.assert_admin_permission('users.manage');
@@ -514,10 +632,52 @@ begin
 end;
 $$;
 
+-- Called manually once from the SQL editor by the database owner after creating
+-- an Auth user through the Dashboard. This is not exposed through PostgREST.
+create or replace function private.bootstrap_first_admin(p_user_id uuid, p_display_name text)
+returns void
+language plpgsql security definer
+set search_path = pg_catalog, public, private, pg_temp
+as $$
+declare
+  v_consumed_at timestamptz;
+begin
+  if p_user_id is null or p_display_name is null
+    or length(btrim(p_display_name)) = 0 or char_length(p_display_name) > 120 then
+    raise exception 'initial administrator and display name are required' using errcode = '22023';
+  end if;
+  select consumed_at into v_consumed_at from private.admin_bootstrap_state
+    where singleton for update;
+  if not found or v_consumed_at is not null then
+    raise exception 'initial administrator bootstrap was already consumed' using errcode = '55000';
+  end if;
+  if exists (select 1 from public.profiles) then
+    raise exception 'bootstrap is allowed only before the first application profile exists' using errcode = '55000';
+  end if;
+  insert into public.profiles(user_id, display_name, primary_sector_id)
+    values (p_user_id, btrim(p_display_name), null);
+  insert into public.user_permissions(user_id, permission_key)
+  values
+    (p_user_id, 'users.manage'),
+    (p_user_id, 'permissions.manage'),
+    (p_user_id, 'audit.read'),
+    (p_user_id, 'orders.read_all'),
+    (p_user_id, 'catalog.manage');
+  update private.admin_bootstrap_state
+    set consumed_at = clock_timestamp(), consumed_by = p_user_id where singleton;
+  insert into public.audit_log(actor_id, action, entity_type, entity_id, details)
+    values (null, 'security.initial_admin_bootstrap', 'profile', p_user_id::text,
+      jsonb_build_object('display_name', btrim(p_display_name), 'source', 'private_owner_runbook'));
+end;
+$$;
+
+revoke all on function private.bootstrap_first_admin(uuid, text) from public, anon, authenticated, service_role;
+grant execute on function private.bootstrap_first_admin(uuid, text) to postgres;
+
 create or replace function public.admin_set_sector_active(p_sector_id text, p_active boolean)
 returns void
 language plpgsql security definer
-set search_path = public, pg_temp
+set search_path = pg_catalog, public, pg_temp
 as $$
 begin
   perform public.assert_admin_permission('users.manage');
@@ -532,7 +692,7 @@ $$;
 create or replace function public.admin_assign_sector(p_user_id uuid, p_sector_id text, p_assigned boolean)
 returns void
 language plpgsql security definer
-set search_path = public, pg_temp
+set search_path = pg_catalog, public, pg_temp
 as $$
 declare
   v_primary text;
@@ -567,10 +727,17 @@ $$;
 create or replace function public.admin_set_user_permission(p_user_id uuid, p_permission_key text, p_granted boolean)
 returns void
 language plpgsql security definer
-set search_path = public, pg_temp
+set search_path = pg_catalog, public, pg_temp
 as $$
+declare
+  v_changed integer;
+  v_active_admins bigint;
 begin
   perform public.assert_admin_permission('permissions.manage');
+  if p_permission_key = 'users.manage' and p_granted = false then
+    lock table public.user_permissions in share row exclusive mode;
+    perform public.assert_admin_permission('permissions.manage');
+  end if;
   if p_granted is null then raise exception 'granted flag is required' using errcode = '22023'; end if;
   if not exists (select 1 from public.profiles p where p.user_id = p_user_id) then
     raise exception 'profile not found' using errcode = 'P0002';
@@ -582,32 +749,47 @@ begin
     insert into public.user_permissions (user_id, permission_key, granted_by)
     values (p_user_id, p_permission_key, auth.uid())
     on conflict (user_id, permission_key) do nothing;
+    get diagnostics v_changed = row_count;
   else
     delete from public.user_permissions where user_id = p_user_id and permission_key = p_permission_key;
+    get diagnostics v_changed = row_count;
+    if p_permission_key = 'users.manage' and v_changed > 0 then
+      select count(*) into v_active_admins from public.profiles p
+        join public.user_permissions up on up.user_id = p.user_id
+        where p.active and up.permission_key = 'users.manage';
+      if v_active_admins <= 1 then
+        raise exception 'the last active user administrator cannot be demoted' using errcode = '55000';
+      end if;
+    end if;
   end if;
+  if v_changed = 0 then return; end if;
   perform public.append_audit(case when p_granted then 'user.permission_granted' else 'user.permission_revoked' end,
     'profile', p_user_id::text, null, null, jsonb_build_object('permission_key', p_permission_key));
 end;
 $$;
 
 -- SECURITY DEFINER functions are not callable by default clients unless explicitly granted.
-revoke all on function public.assert_sector_permission(text, text) from public, anon, authenticated;
-revoke all on function public.assert_active_sector(text) from public, anon, authenticated;
-revoke all on function public.assert_admin_permission(text) from public, anon, authenticated;
-revoke all on function public.append_audit(text, text, text, text, uuid, jsonb) from public, anon, authenticated;
-revoke all on function public.create_order(text, text, text, text, jsonb, uuid) from public, anon, authenticated;
-revoke all on function public.record_delivery(uuid, jsonb, uuid) from public, anon, authenticated;
-revoke all on function public.cancel_order(uuid, text) from public, anon, authenticated;
-revoke all on function public.adjust_inventory(uuid, uuid, numeric, text, uuid) from public, anon, authenticated;
-revoke all on function public.admin_set_primary_sector(uuid, text) from public, anon, authenticated;
-revoke all on function public.admin_provision_profile(uuid, text, text, uuid) from public, anon, authenticated;
-revoke all on function public.admin_set_sector_active(text, boolean) from public, anon, authenticated;
-revoke all on function public.admin_assign_sector(uuid, text, boolean) from public, anon, authenticated;
-revoke all on function public.admin_set_user_permission(uuid, text, boolean) from public, anon, authenticated;
+revoke all on function public.assert_sector_permission(text, text) from public, anon, authenticated, service_role;
+revoke all on function public.assert_active_sector(text) from public, anon, authenticated, service_role;
+revoke all on function public.assert_admin_permission(text) from public, anon, authenticated, service_role;
+revoke all on function public.append_audit(text, text, text, text, uuid, jsonb) from public, anon, authenticated, service_role;
+revoke all on function public.create_order(text, text, text, text, jsonb, uuid) from public, anon, authenticated, service_role;
+revoke all on function public.record_delivery(uuid, jsonb, uuid) from public, anon, authenticated, service_role;
+revoke all on function public.cancel_order(uuid, text) from public, anon, authenticated, service_role;
+revoke all on function public.start_order_preparation(uuid) from public, anon, authenticated, service_role;
+revoke all on function public.compensate_inventory(uuid, uuid, text) from public, anon, authenticated, service_role;
+revoke all on function public.adjust_inventory(uuid, uuid, numeric, text, uuid) from public, anon, authenticated, service_role;
+revoke all on function public.admin_set_primary_sector(uuid, text) from public, anon, authenticated, service_role;
+revoke all on function public.admin_provision_profile(uuid, text, text, uuid) from public, anon, authenticated, service_role;
+revoke all on function public.admin_set_sector_active(text, boolean) from public, anon, authenticated, service_role;
+revoke all on function public.admin_assign_sector(uuid, text, boolean) from public, anon, authenticated, service_role;
+revoke all on function public.admin_set_user_permission(uuid, text, boolean) from public, anon, authenticated, service_role;
 
 grant execute on function public.create_order(text, text, text, text, jsonb, uuid) to authenticated;
 grant execute on function public.record_delivery(uuid, jsonb, uuid) to authenticated;
 grant execute on function public.cancel_order(uuid, text) to authenticated;
+grant execute on function public.start_order_preparation(uuid) to authenticated;
+grant execute on function public.compensate_inventory(uuid, uuid, text) to authenticated;
 grant execute on function public.adjust_inventory(uuid, uuid, numeric, text, uuid) to authenticated;
 grant execute on function public.admin_set_primary_sector(uuid, text) to authenticated;
 grant execute on function public.admin_provision_profile(uuid, text, text, uuid) to authenticated;

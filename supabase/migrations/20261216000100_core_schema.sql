@@ -47,10 +47,13 @@ create table public.permission_catalog (
 insert into public.permission_catalog (permission_key, description, administrative) values
   ('orders.create', 'Crear pedidos en sectores autorizados', false),
   ('orders.deliver', 'Registrar entregas reales en sectores autorizados', false),
-  ('orders.cancel', 'Cancelar pedidos en sectores autorizados', false),
+  ('orders.prepare', 'Marcar el inicio de preparación en sectores autorizados', false),
+  ('orders.cancel_before_preparation', 'Cancelar pedidos propios antes de preparar', false),
+  ('orders.cancel_after_preparation', 'Cancelar remanentes después de preparar en sectores autorizados', false),
   ('orders.read_all', 'Leer pedidos de todos los sectores', true),
   ('inventory.read', 'Leer saldos de inventario en sectores autorizados', false),
   ('inventory.adjust', 'Registrar ajustes de inventario en sectores autorizados', false),
+  ('inventory.compensate', 'Registrar compensaciones de movimientos en sectores autorizados', false),
   ('inventory.read_movements', 'Leer movimientos de inventario en sectores autorizados', false),
   ('users.manage', 'Administrar perfiles y asignaciones sectoriales', true),
   ('permissions.manage', 'Otorgar y revocar permisos individuales', true),
@@ -114,6 +117,7 @@ create table public.orders (
   guest_name text,
   notes text,
   status text not null default 'open',
+  prepared_at timestamptz,
   created_by uuid not null references public.profiles(user_id) on delete restrict,
   request_key uuid not null,
   request_payload jsonb not null,
@@ -234,6 +238,7 @@ create table public.inventory_movements (
   balance_after numeric(14,3) not null,
   delivery_item_id uuid unique references public.delivery_items(id) on delete restrict,
   request_key uuid,
+  compensates_movement_id uuid unique references public.inventory_movements(id) on delete restrict,
   reason text,
   actor_id uuid not null references public.profiles(user_id) on delete restrict,
   created_at timestamptz not null default now(),
@@ -241,17 +246,20 @@ create table public.inventory_movements (
   foreign key (location_id, sector_id) references public.locations(id, sector_id) on delete restrict,
   foreign key (delivery_item_id, sector_id, product_id, location_id)
     references public.delivery_items(id, sector_id, product_id, location_id) on delete restrict,
-  constraint inventory_movements_type_check check (movement_type in ('delivery', 'adjustment')),
+  constraint inventory_movements_type_check check (movement_type in ('delivery', 'adjustment', 'compensation')),
   constraint inventory_movements_delta_nonzero check (quantity_delta <> 0 and quantity_delta::text not in ('NaN', 'Infinity', '-Infinity')),
   constraint inventory_movements_balance_nonnegative check (balance_after >= 0 and balance_after::text not in ('NaN', 'Infinity', '-Infinity')),
   constraint inventory_movements_shape_check check (
-    (movement_type = 'delivery' and delivery_item_id is not null and request_key is null and reason is null and quantity_delta < 0)
+    (movement_type = 'delivery' and delivery_item_id is not null and request_key is null and reason is null
+      and compensates_movement_id is null and quantity_delta < 0)
     or (movement_type = 'adjustment' and delivery_item_id is null and request_key is not null
-        and reason is not null and length(btrim(reason)) > 0 and char_length(reason) <= 500)
+        and compensates_movement_id is null and reason is not null and length(btrim(reason)) > 0 and char_length(reason) <= 500)
+    or (movement_type = 'compensation' and delivery_item_id is null and request_key is not null
+        and compensates_movement_id is not null and reason is not null and length(btrim(reason)) > 0 and char_length(reason) <= 500)
   )
 );
 create unique index inventory_adjustment_idempotency_idx
-  on public.inventory_movements (actor_id, request_key) where movement_type = 'adjustment';
+  on public.inventory_movements (actor_id, request_key) where movement_type in ('adjustment', 'compensation');
 create index inventory_movements_sector_time_idx on public.inventory_movements (sector_id, created_at desc);
 create index inventory_movements_product_location_idx on public.inventory_movements (product_id, location_id, created_at desc);
 
@@ -272,8 +280,21 @@ create index audit_log_created_idx on public.audit_log (created_at desc);
 create index audit_log_actor_created_idx on public.audit_log (actor_id, created_at desc);
 create index audit_log_entity_idx on public.audit_log (entity_type, entity_id, created_at desc);
 
+-- Private one-shot state for the initial administrator bootstrap. This schema is
+-- deliberately not exposed through Supabase's PostgREST API schemas.
+create schema if not exists private;
+revoke all on schema private from public, anon, authenticated, service_role;
+grant usage on schema private to postgres;
+create table private.admin_bootstrap_state (
+  singleton boolean primary key default true check (singleton),
+  consumed_at timestamptz,
+  consumed_by uuid references auth.users(id) on delete restrict
+);
+insert into private.admin_bootstrap_state(singleton) values (true);
+revoke all on private.admin_bootstrap_state from public, anon, authenticated, service_role;
+
 create or replace function public.touch_updated_at()
-returns trigger language plpgsql set search_path = public, pg_temp as $$
+returns trigger language plpgsql set search_path = pg_catalog, public, pg_temp as $$
 begin
   new.updated_at := now();
   return new;
@@ -287,7 +308,7 @@ create trigger orders_touch_updated_at before update on public.orders
   for each row execute function public.touch_updated_at();
 
 create or replace function public.reject_immutable_change()
-returns trigger language plpgsql set search_path = public, pg_temp as $$
+returns trigger language plpgsql set search_path = pg_catalog, public, pg_temp as $$
 begin
   raise exception 'table % is append-only', tg_table_name using errcode = '55000';
 end;

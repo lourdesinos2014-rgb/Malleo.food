@@ -1,7 +1,7 @@
 const app = document.querySelector("#app");
 const toastRegion = document.querySelector("#toast-region");
 const labels = { dashboard: "Panel", orders: "Pedidos", inventory: "Inventario", catalog: "Productos", reports: "Reportes", admin: "Administración", ai: "MALLEO IA", mfa: "Seguridad" };
-const state = { client: null, session: null, user: null, profile: null, sectors: [], sectorIds: [], permissions: new Set(), orders: [], orderItems: [], products: [], locations: [], balances: [], page: "dashboard", modal: null, aiMessages: [], mfa: null, busy: false };
+const state = { client: null, session: null, user: null, profile: null, sectors: [], sectorIds: [], permissions: new Set(), orders: [], orderItems: [], products: [], locations: [], balances: [], page: "dashboard", modal: null, aiMessages: [], mfa: null, busy: false, compensationRetries: new Map() };
 const escapeHtml = (value = "") => String(value).replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]);
 const can = (permission) => state.permissions.has(permission);
 const uuid = () => crypto.randomUUID();
@@ -17,6 +17,31 @@ const humanError = (error) => {
   if (/network|fetch/i.test(message)) return "No se pudo conectar. Revisá la conexión e intentá otra vez.";
   return message;
 };
+async function aiErrorMessage(error) {
+  let code = error?.code || error?.message || "";
+  try {
+    if (error?.context instanceof Response) code = (await error.context.clone().json())?.error || code;
+  } catch { /* use the generic, non-sensitive message */ }
+  const messages = {
+    authentication_required: "La sesion no esta disponible. Volve a iniciar sesion.",
+    invalid_session: "La sesion vencio. Volve a iniciar sesion.",
+    malleo_ai_read_required: "Tu cuenta no tiene el permiso individual malleo_ai.read.",
+    active_profile_required: "El perfil esta desactivado. Contacta a una persona administradora.",
+    ai_provider_not_configured: "MALLEO IA todavia no tiene una API key configurada como secreto del servidor.",
+    ai_external_data_transfer_not_approved: "La transferencia de datos al proveedor sigue desactivada en el entorno local.",
+    ai_provider_not_supported: "El proveedor configurado no esta disponible.",
+    ai_provider_key_rejected: "Gemini rechazo la API key del servidor. Revisala en la configuracion local.",
+    ai_provider_model_configuration_error: "Gemini no acepto el modelo o la solicitud. Revisa MALLEO_AI_MODEL.",
+    ai_request_rate_limited: "Alcanzaste el limite local de consultas. Espera un minuto e intenta otra vez.",
+    ai_provider_rate_limited: "Gemini alcanzo su cuota temporal. Espera un poco e intenta otra vez.",
+    ai_authorized_data_unavailable: "No se pudieron consultar tus datos autorizados. No se genero una respuesta con datos inventados.",
+    ai_provider_timeout: "Gemini tardo demasiado en responder. Intenta otra vez.",
+    ai_response_incomplete: "Gemini devolvio una respuesta incompleta. Intenta con una consulta mas breve.",
+    ai_empty_response: "Gemini no devolvio texto. Intenta otra vez.",
+    request_too_large: "La consulta o el historial temporal superan el limite permitido.",
+  };
+  return messages[code] || "MALLEO IA no esta disponible en este momento. No se inventaron datos.";
+}
 const run = async (action) => {
   if (state.busy) return;
   state.busy = true;
@@ -26,7 +51,7 @@ const run = async (action) => {
 };
 const request = async (table, query) => { const { data, error } = await query; if (error) throw error; return data ?? []; };
 const rpc = async (name, params) => { const { data, error } = await state.client.rpc(name, params); if (error) throw error; return data; };
-const allowedSectors = () => state.sectors.filter((sector) => state.sectorIds.includes(sector.id) && sector.active);
+const allowedSectors = () => state.sectors.filter((sector) => sector.active && (state.sectorIds.includes(sector.id) || (state.aal2 && (can("users.manage") || can("orders.read_all")))));
 const sectorName = (id) => state.sectors.find((sector) => sector.id === id)?.name || id || "—";
 
 function renderLogin(message = "") {
@@ -47,7 +72,7 @@ function renderNoAccess() {
 
 function navItems() {
   const items = [{ id: "dashboard", text: "Panel" }, { id: "orders", text: "Pedidos" }];
-  if (can("inventory.read") || can("inventory.adjust") || can("inventory.read_movements")) items.push({ id: "inventory", text: "Inventario" });
+  if (can("inventory.read") || can("inventory.adjust") || can("inventory.read_movements") || can("inventory.compensate")) items.push({ id: "inventory", text: "Inventario" });
   if (can("orders.create") || can("inventory.read")) items.push({ id: "catalog", text: "Productos" });
   if (can("reports.read")) items.push({ id: "reports", text: "Reportes" });
   if (["users.manage", "permissions.manage", "catalog.manage", "audit.read"].some(can)) items.push({ id: "admin", text: "Administración" });
@@ -74,7 +99,10 @@ function orderCard(order) {
   const deliveredByItem = deliveredTotals(order.id);
   const lines = items.map((item) => { const delivered = deliveredByItem[item.id] || 0; return `<li>${escapeHtml(item.product_name)} ? ${qty(delivered)} / ${qty(item.quantity)} ${escapeHtml(item.unit)}</li>`; }).join("");
   const canDeliver = can("orders.deliver") && ["open", "partially_delivered"].includes(order.status);
-  const canCancel = can("orders.cancel") && ["open", "partially_delivered"].includes(order.status);
+  const openOrder = ["open", "partially_delivered"].includes(order.status);
+  const canPrepare = can("orders.prepare") && openOrder && !order.prepared_at;
+  const canCancelBefore = openOrder && !order.prepared_at && order.created_by === state.session?.user?.id && can("orders.cancel_before_preparation");
+  const canCancelAfter = openOrder && Boolean(order.prepared_at) && can("orders.cancel_after_preparation");
   const deliveryHistory = (state.deliveries || []).filter((delivery) => delivery.order_id === order.id).map((delivery) => {
     const actor = state.profiles?.find((profile) => profile.user_id === delivery.delivered_by)?.display_name || delivery.delivered_by;
     const lines = delivery.delivery_items.map((line) => `${qty(line.quantity)} ? ${escapeHtml(state.orderItems.find((item) => item.id === line.order_item_id)?.product_name || line.order_item_id)}`).join("; ");
@@ -83,7 +111,15 @@ function orderCard(order) {
   const cancellation = (state.cancellations || []).find((event) => event.order_id === order.id);
   const cancellationHistory = cancellation ? `<li>${escapeHtml(new Date(cancellation.cancelled_at).toLocaleString("es-AR"))} ? Cancelado por ${escapeHtml(cancellation.cancelled_by)} ? ${escapeHtml(cancellation.reason)}</li>` : "";
   const history = deliveryHistory || cancellationHistory ? `<details class="order-history"><summary>Historial de entregas y cancelacion</summary><ul>${deliveryHistory}${cancellationHistory}</ul></details>` : "";
-  return `<article class="order-card"><div class="order-card-head"><div><strong>Pedido #${escapeHtml(order.order_number)}</strong><span>${escapeHtml(sectorName(order.sector_id))} ? ${new Date(order.created_at).toLocaleString("es-AR")}</span></div><span class="status-chip ${escapeHtml(order.status)}">${escapeHtml(labelStatus(order.status))}</span></div><p><b>${escapeHtml(order.guest_name || "Sin huesped")}</b> ? ${escapeHtml(order.service_location)}</p>${order.notes ? `<p class="muted">${escapeHtml(order.notes)}</p>` : ""}<ul>${lines || "<li>Pedido sin lineas</li>"}</ul>${history}<div class="card-actions">${canDeliver ? `<button class="primary-button" data-action="deliver" data-id="${escapeHtml(order.id)}">Registrar entrega</button>` : ""}${canCancel ? `<button class="secondary-button danger-button" data-action="cancel" data-id="${escapeHtml(order.id)}">Cancelar remanente</button>` : ""}</div></article>`;
+  return `<article class="order-card"><div class="order-card-head"><div><strong>Pedido #${escapeHtml(order.order_number)}</strong><span>${escapeHtml(sectorName(order.sector_id))} ? ${new Date(order.created_at).toLocaleString("es-AR")}</span></div><span class="status-chip ${escapeHtml(order.status)}">${escapeHtml(labelStatus(order.status))}</span></div><p><b>${escapeHtml(order.guest_name || "Sin huesped")}</b> ? ${escapeHtml(order.service_location)}</p>${order.notes ? `<p class="muted">${escapeHtml(order.notes)}</p>` : ""}<ul>${lines || "<li>Pedido sin lineas</li>"}</ul>${history}<div class="card-actions">${canPrepare ? `<button class="secondary-button" data-action="prepare" data-id="${escapeHtml(order.id)}">Iniciar preparacion</button>` : ""}${canDeliver ? `<button class="primary-button" data-action="deliver" data-id="${escapeHtml(order.id)}">Registrar entrega</button>` : ""}${canCancelBefore || canCancelAfter ? `<button class="secondary-button danger-button" data-action="cancel" data-id="${escapeHtml(order.id)}">Cancelar remanente</button>` : ""}</div></article>`;
+}
+async function loadMovements() {
+  return request("inventory_movements", state.client.from("inventory_movements").select("id,sector_id,product_id,location_id,movement_type,quantity_delta,balance_after,compensates_movement_id,reason,created_at").order("created_at", { ascending: false }).limit(100));
+}
+async function showMovements() {
+  const rows = await loadMovements();
+  const compensatedIds = new Set(rows.filter((row) => row.compensates_movement_id).map((row) => row.compensates_movement_id));
+  formModal("Movimientos recientes", `<div class="audit-list">${rows.map((row) => `<article><time>${escapeHtml(new Date(row.created_at).toLocaleString("es-AR"))}</time><strong>${escapeHtml(row.movement_type)} - ${qty(row.quantity_delta)}</strong><span>${escapeHtml(sectorName(row.sector_id))} - saldo ${qty(row.balance_after)} - ${escapeHtml(row.reason || "delivery")}</span>${can("inventory.compensate") && row.movement_type !== "compensation" && !compensatedIds.has(row.id) ? `<button class="secondary-button" data-action="compensate" data-id="${escapeHtml(row.id)}">Compensar</button>` : ""}</article>`).join("") || "Sin movimientos."}</div>`);
 }
 function deliveredTotals(orderId) {
   const map = {};
@@ -103,7 +139,7 @@ function renderInventory() {
       return `<tr><td>${escapeHtml(product.name)}</td><td>${escapeHtml(location.name)}</td><td>${qty(quantity)} ${escapeHtml(product.unit)}</td><td>${escapeHtml(sectorName(product.sector_id))}</td><td>${can("inventory.adjust") ? `<button class="secondary-button" data-action="adjust" data-product="${escapeHtml(product.id)}" data-location="${escapeHtml(location.id)}">Ajustar</button>` : "?"}</td></tr>`;
     })
   ).join("");
-  return `${pageHeading("EXISTENCIAS", "Inventario por ubicacion", "Los ajustes dejan un movimiento auditado.")}${can("inventory.read_movements") ? `<button class="secondary-button" data-action="movements">Ver movimientos</button>` : ""}<div class="table-panel"><div class="table-scroll"><table><thead><tr><th>Producto</th><th>Ubicacion</th><th>Existencia</th><th>Sector</th><th>Accion</th></tr></thead><tbody>${rows || `<tr><td colspan="5">No hay ubicaciones o productos inventariables activos.</td></tr>`}</tbody></table></div></div>`;
+  return `${pageHeading("EXISTENCIAS", "Inventario por ubicacion", "Los ajustes dejan un movimiento auditado.")}${(can("inventory.read_movements") || can("inventory.compensate")) ? `<button class="secondary-button" data-action="movements">Ver movimientos</button>` : ""}<div class="table-panel"><div class="table-scroll"><table><thead><tr><th>Producto</th><th>Ubicacion</th><th>Existencia</th><th>Sector</th><th>Accion</th></tr></thead><tbody>${rows || `<tr><td colspan="5">No hay ubicaciones o productos inventariables activos.</td></tr>`}</tbody></table></div></div>`;
 }
 function renderCatalog() {
   return `${pageHeading("CATÁLOGO", "Productos", "Catálogo activo en los sectores a los que tenés acceso.")}<div class="catalog-grid">${state.products.map((product) => `<article class="catalog-card"><p class="eyebrow">${escapeHtml(sectorName(product.sector_id))}</p><h2>${escapeHtml(product.name)}</h2><p>${escapeHtml(product.sku || "Sin SKU")} · ${escapeHtml(product.unit)}</p><strong>${money(product.unit_price)}</strong>${product.inventory_tracked ? `<span class="status-chip">Controla existencias</span>` : `<span class="status-chip">Sin descuento de stock</span>`}</article>`).join("") || `<p class="empty-state">No hay productos activos en tus sectores operativos.</p>`}</div>`;
@@ -179,9 +215,9 @@ function isAdminLike() { return ["users.manage", "permissions.manage", "catalog.
 async function refreshData() {
   const [orders, products, locations, balances] = await Promise.all([
     request("orders", state.client.from("orders").select("*").order("created_at", { ascending: false }).limit(200)),
-    can("orders.create") || can("inventory.read") || can("inventory.adjust") || can("catalog.manage") || can("malleo_ai.read") ? request("products", state.client.from("products").select("*").order("name").then((result) => can("catalog.manage") ? result : { ...result, data: result.data?.filter((product) => product.active) })) : Promise.resolve([]),
-    can("orders.deliver") || can("inventory.read") || can("inventory.adjust") || can("catalog.manage") ? request("locations", state.client.from("locations").select("*").order("name").then((result) => can("catalog.manage") ? result : { ...result, data: result.data?.filter((location) => location.active) })) : Promise.resolve([]),
-    can("inventory.read") || can("inventory.adjust") || can("malleo_ai.read") ? request("inventory_balances", state.client.from("inventory_balances").select("*")) : Promise.resolve([]),
+    can("orders.create") || can("inventory.read") || can("inventory.adjust") || can("inventory.compensate") || can("catalog.manage") || can("malleo_ai.read") ? request("products", state.client.from("products").select("*").order("name").then((result) => can("catalog.manage") ? result : { ...result, data: result.data?.filter((product) => product.active) })) : Promise.resolve([]),
+    can("orders.deliver") || can("inventory.read") || can("inventory.adjust") || can("inventory.compensate") || can("catalog.manage") ? request("locations", state.client.from("locations").select("*").order("name").then((result) => can("catalog.manage") ? result : { ...result, data: result.data?.filter((location) => location.active) })) : Promise.resolve([]),
+    can("inventory.read") || can("inventory.adjust") || can("inventory.compensate") || can("malleo_ai.read") ? request("inventory_balances", state.client.from("inventory_balances").select("*")) : Promise.resolve([]),
   ]);
   state.orders = orders;
   state.products = products;
@@ -295,7 +331,7 @@ async function handleSubmit(event) {
     } else if (type === "delivery") {
       const rows = [...form.querySelectorAll(".delivery-line")].map((line) => ({ order_item_id: line.querySelector('[name="order_item_id"]').value, location_id: line.querySelector('[name="location_id"]').value, quantity: Number(line.querySelector('[name="quantity"]').value) }));
       await rpc("record_delivery", { p_order_id: form.dataset.order, p_items: rows, p_request_key: fd.get("request_key") });
-      state.modal = null; await refreshData(); renderPage(); notify("Entrega registrada y stock actualizado en el servidor.");
+      state.modal = null; await refreshData(); renderPage(); notify("Se registro la cantidad disponible; el remanente sigue pendiente.");
     } else if (type === "adjustment") {
       await rpc("adjust_inventory", { p_location_id: form.dataset.location, p_product_id: form.dataset.product, p_delta: Number(fd.get("delta")), p_reason: String(fd.get("reason")).trim(), p_request_key: fd.get("request_key") });
       state.modal = null; await refreshData(); renderPage(); notify("Movimiento de inventario registrado.");
@@ -334,8 +370,18 @@ async function handleSubmit(event) {
       state.aiMessages.push({ role: "user", text: question });
       state.aiMessages = state.aiMessages.slice(-20);
       renderPage();
-      const { data, error } = await state.client.functions.invoke("malleo-ai", { body: { question, messages: state.aiMessages.slice(-10) } });
-      if (error) throw error;
+      const { data, error } = await state.client.functions.invoke("malleo-ai", { body: { question, messages: state.aiMessages.slice(-10, -1) } });
+      if (error) {
+        state.aiMessages.push({ role: "assistant", text: await aiErrorMessage(error) });
+        state.aiMessages = state.aiMessages.slice(-20);
+        renderPage();
+        return;
+      }
+      if (typeof data?.answer !== "string" || !data.answer.trim()) {
+        state.aiMessages.push({ role: "assistant", text: "MALLEO IA devolvio una respuesta vacia. Intenta otra vez." });
+        renderPage();
+        return;
+      }
       state.aiMessages.push({ role: "assistant", text: data.answer });
       renderPage();
     }
@@ -385,6 +431,7 @@ async function handleClick(event) {
   if (button.dataset.action === "add-order-line") document.querySelector("#order-lines")?.insertAdjacentHTML("beforeend", orderLine(document.querySelector('[data-form="order"] [name="product_id"]')?.innerHTML || ""));
   if (button.dataset.action === "remove-order-line") { if (document.querySelectorAll("[data-order-line]").length > 1) button.closest("[data-order-line]").remove(); }
   if (button.dataset.action === "deliver") openDelivery(id);
+  if (button.dataset.action === "prepare") await run(async () => { await rpc("start_order_preparation", { p_order_id: id }); await refreshData(); renderPage(); notify("Preparacion iniciada y auditada."); });
   if (button.dataset.action === "cancel") {
     const reason = window.prompt("Motivo para cancelar el remanente del pedido:");
     if (reason?.trim()) await run(async () => { await rpc("cancel_order", { p_order_id: id, p_reason: reason.trim() }); await refreshData(); renderPage(); notify("Remanente cancelado; las entregas previas permanecen intactas."); });
@@ -397,12 +444,21 @@ async function handleClick(event) {
   if (button.dataset.action === "edit-location") editLocation(id);
   if (button.dataset.action === "set-product-active") await run(async () => { await rpc("admin_set_sector_product_active", { p_product_id: id, p_active: button.dataset.active === "true" }); await refreshData(); await loadAdminData(); notify("Disponibilidad del producto por sector actualizada."); });
   if (button.dataset.action === "toggle-profile") await run(async () => { await rpc("admin_set_profile_active", { p_user_id: id, p_active: button.dataset.active === "true" }); await loadAdminData(); notify("Estado del perfil actualizado."); });
-  if (button.dataset.action === "movements") {
+  if (button.dataset.action === "compensate") {
+    let pending = state.compensationRetries.get(id);
+    if (!pending) {
+      const reason = window.prompt("Motivo para compensar este movimiento:");
+      if (!reason?.trim()) return;
+      pending = { requestKey: uuid(), reason: reason.trim() };
+      state.compensationRetries.set(id, pending);
+    }
     await run(async () => {
-      const rows = await request("inventory_movements", state.client.from("inventory_movements").select("id,sector_id,product_id,location_id,movement_type,quantity_delta,balance_after,reason,created_at").order("created_at", { ascending: false }).limit(100));
-      formModal("Movimientos recientes", `<div class="audit-list">${rows.map((row) => `<article><time>${escapeHtml(new Date(row.created_at).toLocaleString("es-AR"))}</time><strong>${escapeHtml(row.movement_type)} · ${qty(row.quantity_delta)}</strong><span>${escapeHtml(sectorName(row.sector_id))} · saldo ${qty(row.balance_after)} · ${escapeHtml(row.reason || "entrega")}</span></article>`).join("") || "Sin movimientos."}</div>`);
+      await rpc("compensate_inventory", { p_movement_id: id, p_request_key: pending.requestKey, p_reason: pending.reason });
+      state.compensationRetries.delete(id);
+      await refreshData(); await showMovements(); notify("Compensacion auditada registrada.");
     });
   }
+  if (button.dataset.action === "movements") await run(showMovements);
 }
 
 async function boot() {
@@ -425,7 +481,7 @@ async function boot() {
   });
   state.client.auth.onAuthStateChange((event, session) => {
     state.session = session;
-    if (event === "SIGNED_OUT") { state.aiMessages = []; state.orders = []; state.profile = null; state.permissions.clear(); renderPage(); }
+    if (event === "SIGNED_OUT") { state.aiMessages = []; state.compensationRetries.clear(); state.orders = []; state.profile = null; state.permissions.clear(); renderPage(); }
     else if (event === "PASSWORD_RECOVERY") { state.passwordRecovery = true; renderPage(); }
     else if (session && ["SIGNED_IN", "TOKEN_REFRESHED", "MFA_CHALLENGE_VERIFIED", "USER_UPDATED"].includes(event)) queueMicrotask(() => hydrate().catch((error) => { console.error(error); notify(humanError(error), true); }));
   });

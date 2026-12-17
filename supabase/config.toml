@@ -3,6 +3,9 @@ project_id = "malleo-food"
 [db]
 major_version = 16
 
+[auth]
+enable_signup = false
+
 [functions.admin-users]
 verify_jwt = true
 

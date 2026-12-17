@@ -36,7 +36,7 @@ drop index if exists public.products_sku_unique;
 create or replace function public.sync_catalog_item_snapshots()
 returns trigger
 language plpgsql security definer
-set search_path = public, pg_temp
+set search_path = pg_catalog, public, pg_temp
 as $$
 begin
   update public.products set sku = new.sku, name = new.name, unit = new.unit,
@@ -76,12 +76,13 @@ create or replace function public.admin_upsert_product(
 )
 returns uuid
 language plpgsql security definer
-set search_path = public, pg_temp
+set search_path = pg_catalog, public, pg_temp
 as $$
 declare
   v_actor uuid := auth.uid();
   v_id uuid;
   v_catalog_item_id uuid;
+  v_locked_catalog_item_id uuid;
   v_old_sector text;
   v_shared boolean;
 begin
@@ -95,7 +96,7 @@ begin
   end if;
   if p_product_id is null then
     perform public.assert_admin_permission('catalog.manage');
-    if not public.has_explicit_sector_access(p_sector_id) then
+    if not public.can_operate_in_sector(p_sector_id) then
       raise exception 'sector access denied' using errcode = '42501';
     end if;
     perform public.assert_active_sector(p_sector_id);
@@ -109,13 +110,22 @@ begin
     perform public.append_audit('catalog.product_created', 'product', v_id::text, p_sector_id,
       null, jsonb_build_object('catalog_item_id', v_catalog_item_id, 'name', btrim(p_name), 'active', p_active));
   else
+    -- Lock the shared master before any sector clone. All catalog edits use this
+    -- order, avoiding cross-sector deadlocks when a master trigger syncs clones.
     select p.sector_id, p.catalog_item_id into v_old_sector, v_catalog_item_id
-    from public.products p where p.id = p_product_id for update;
+    from public.products p where p.id = p_product_id;
     if not found then raise exception 'product not found' using errcode = 'P0002'; end if;
     if v_old_sector <> p_sector_id then
       raise exception 'product sector is immutable; share the catalog item into another sector' using errcode = '22023';
     end if;
-    if not public.has_explicit_sector_access(v_old_sector) then
+    perform 1 from public.catalog_items ci where ci.id = v_catalog_item_id for update;
+    if not found then raise exception 'shared catalog item not found' using errcode = '23503'; end if;
+    select p.sector_id, p.catalog_item_id into v_old_sector, v_locked_catalog_item_id
+      from public.products p where p.id = p_product_id for update;
+    if not found or v_locked_catalog_item_id <> v_catalog_item_id then
+      raise exception 'product catalog reference changed; retry the operation' using errcode = '40001';
+    end if;
+    if not public.can_operate_in_sector(v_old_sector) then
       raise exception 'sector access denied' using errcode = '42501';
     end if;
     perform public.assert_active_sector(v_old_sector);
@@ -130,7 +140,7 @@ begin
         perform public.assert_admin_permission('users.manage');
       else
         if exists (select 1 from public.products p where p.catalog_item_id = v_catalog_item_id
-          and not public.has_explicit_sector_access(p.sector_id)) then
+          and not public.can_operate_in_sector(p.sector_id)) then
           raise exception 'updating a shared catalog item requires access to every enabled sector or users.manage' using errcode = '42501';
         end if;
         perform public.assert_admin_permission('catalog.manage');
@@ -152,7 +162,7 @@ $$;
 create or replace function public.admin_share_catalog_product(p_product_id uuid, p_target_sector_id text)
 returns uuid
 language plpgsql security definer
-set search_path = public, pg_temp
+set search_path = pg_catalog, public, pg_temp
 as $$
 declare
   v_actor uuid := auth.uid();
@@ -161,16 +171,19 @@ declare
   v_id uuid;
 begin
   perform public.assert_admin_permission('catalog.manage');
-  select * into v_source from public.products where id = p_product_id and active for share;
+  select * into v_source from public.products where id = p_product_id and active;
   if not found then raise exception 'active source product not found' using errcode = 'P0002'; end if;
-  if not public.has_explicit_sector_access(v_source.sector_id)
-    or not public.has_explicit_sector_access(p_target_sector_id) then
+  if not public.can_operate_in_sector(v_source.sector_id)
+    or not public.can_operate_in_sector(p_target_sector_id) then
     raise exception 'source and target sectors must be explicitly assigned' using errcode = '42501';
   end if;
   perform public.assert_active_sector(v_source.sector_id);
   perform public.assert_active_sector(p_target_sector_id);
   select * into v_item from public.catalog_items where id = v_source.catalog_item_id and active for share;
   if not found then raise exception 'catalog item is inactive' using errcode = '55000'; end if;
+  select * into v_source from public.products
+    where id = p_product_id and catalog_item_id = v_item.id and active for share;
+  if not found then raise exception 'source product changed during sharing; retry the operation' using errcode = '40001'; end if;
   insert into public.products (catalog_item_id, sector_id, sku, name, unit, unit_price,
     inventory_tracked, active, created_by)
   values (v_item.id, p_target_sector_id, v_item.sku, v_item.name, v_item.unit, v_item.unit_price,
@@ -190,7 +203,7 @@ $$;
 create or replace function public.admin_set_sector_product_active(p_product_id uuid, p_active boolean)
 returns void
 language plpgsql security definer
-set search_path = public, pg_temp
+set search_path = pg_catalog, public, pg_temp
 as $$
 declare
   v_sector_id text;
@@ -200,7 +213,7 @@ begin
   perform public.assert_admin_permission('catalog.manage');
   select sector_id, active into v_sector_id, v_old_active from public.products where id = p_product_id for update;
   if not found then raise exception 'product not found' using errcode = 'P0002'; end if;
-  if not public.has_explicit_sector_access(v_sector_id) then
+  if not public.can_operate_in_sector(v_sector_id) then
     raise exception 'sector access denied' using errcode = '42501';
   end if;
   perform public.assert_active_sector(v_sector_id);
@@ -211,9 +224,9 @@ begin
 end;
 $$;
 
-revoke all on function public.admin_upsert_product(uuid, text, text, text, text, numeric, boolean, boolean) from public, anon, authenticated;
-revoke all on function public.admin_share_catalog_product(uuid, text) from public, anon, authenticated;
-revoke all on function public.admin_set_sector_product_active(uuid, boolean) from public, anon, authenticated;
+revoke all on function public.admin_upsert_product(uuid, text, text, text, text, numeric, boolean, boolean) from public, anon, authenticated, service_role;
+revoke all on function public.admin_share_catalog_product(uuid, text) from public, anon, authenticated, service_role;
+revoke all on function public.admin_set_sector_product_active(uuid, boolean) from public, anon, authenticated, service_role;
 grant execute on function public.admin_upsert_product(uuid, text, text, text, text, numeric, boolean, boolean) to authenticated;
 grant execute on function public.admin_share_catalog_product(uuid, text) to authenticated;
 grant execute on function public.admin_set_sector_product_active(uuid, boolean) to authenticated;

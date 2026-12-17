@@ -21,6 +21,10 @@ class ApplicationContractTests(unittest.TestCase):
         self.assertIn('rpc("cancel_order"', APP)
         self.assertIn('rpc("adjust_inventory"', APP)
         self.assertIn('rpc("admin_share_catalog_product"', APP)
+        self.assertIn('rpc("start_order_preparation"', APP)
+        self.assertIn('rpc("compensate_inventory"', APP)
+        self.assertIn('can("orders.cancel_before_preparation")', APP)
+        self.assertIn('can("orders.cancel_after_preparation")', APP)
         self.assertNotIn("localStorage", APP)
         self.assertNotIn("initialState", APP)
 
@@ -35,7 +39,8 @@ class ApplicationContractTests(unittest.TestCase):
         self.assertNotIn("SHELL.some", SW)
 
     def test_inventory_movement_readers_can_reach_inventory_page(self):
-        self.assertIn('can("inventory.read_movements")) items.push({ id: "inventory"', APP)
+        self.assertIn('can("inventory.read_movements") || can("inventory.compensate")) items.push({ id: "inventory"', APP)
+        self.assertIn('(can("inventory.read_movements") || can("inventory.compensate")) ? `<button class="secondary-button" data-action="movements"', APP)
 
     def test_operational_forms_reuse_idempotency_keys_until_success(self):
         for form in ("order", "delivery", "adjustment"):
